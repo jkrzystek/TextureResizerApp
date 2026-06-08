@@ -1,0 +1,733 @@
+<!DOCTYPE html>\n<html lang='en'>\n<head>\n    <meta charset='UTF-8'>\n    <meta name='viewport' content='width=device-width, initial-scale=1.0'>\n    <title>Texture Optimizer Pro</title>\n    <link rel='manifest' href='./manifest.json'>\n    <meta name='theme-color' content='#141414'>\n    <link rel='apple-touch-icon' href='./icon.svg'>\n    <script>\n      if ('serviceWorker' in navigator) {\n        window.addEventListener('load', () => {\n          navigator.serviceWorker.register('./sw.js').catch(e => console.log(e));\n        });\n      }\n    </script>\n    <script src='https://cdn.tailwindcss.com'></script>\n    <script src='https://unpkg.com/react@18/umd/react.production.min.js' crossorigin></script>\n    <script src='https://unpkg.com/react-dom@18/umd/react-dom.production.min.js' crossorigin></script>\n    <script src='https://unpkg.com/@babel/standalone/babel.min.js'></script>\n    <script src='https://unpkg.com/lucide@latest'></script>\n    <style>\n        .checkerboard {\n            background-color: #0a0a0a;\n            background-image: linear-gradient(45deg, #141414 25%, transparent 25%, transparent 75%, #141414 75%, #141414), \n                              linear-gradient(45deg, #141414 25%, transparent 25%, transparent 75%, #141414 75%, #141414);\n            background-size: 20px 20px;\n            background-position: 0 0, 10px 10px;\n        }\n        #root { height: 100vh; width: 100vw; overflow: hidden; }\n        ::-webkit-scrollbar { width: 8px; }\n        ::-webkit-scrollbar-track { background: #1f2937; }\n        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }\n        ::-webkit-scrollbar-thumb:hover { background: #6b7280; }\n        input[type='number']::-webkit-inner-spin-button, \n        input[type='number']::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }\n        input[type='number'] { -moz-appearance: textfield; }\n    </style>\n</head>\n<body class='bg-gray-900 text-white selection:bg-indigo-500/30'>\n    <div id='root'></div>\n    <script type='text/babel'>\nconst { useState, useEffect, useRef, useCallback } = React;
+const { Upload, ZoomIn, ZoomOut, Maximize, Lock, Unlock, Download, Settings2, SlidersHorizontal, Image : ImageIcon, CheckSquare, Square, Camera } = lucide;
+
+export default function App() {
+  const [imageParams, setImageParams] = useState({
+    originalSrc: null,
+    originalWidth: 0,
+    originalHeight: 0,
+  });
+
+  const [settings, setSettings] = useState({
+    targetWidth: 1024,
+    targetHeight: 1024,
+    aspectRatioLocked: true,
+    resampleMethod: 'high', // 'nearest', 'bilinear', 'high'
+    preBlur: 0, // Anti-Aliasing Pre-filter
+    postAA: 0, // NEW: Post-Process Edge Smoothing
+    bitDepth: 8, // Bits per channel (8, 6, 4, 2, 1)
+    dithering: 'none', // 'none', 'floyd-steinberg'
+    channels: { r: true, g: true, b: true, a: true },
+    gamma: 1.0,
+  });
+
+  const [processedImage, setProcessedImage] = useState(null);
+  const [snapshotImage, setSnapshotImage] = useState(null); // Snapshot for A/B comparison
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  // Viewport Source Modes
+  const [leftView, setLeftView] = useState('original');
+  const [rightView, setRightView] = useState('processed');
+
+  // Viewport Sync State
+  const [viewState, setViewState] = useState({
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStart = useRef({ x: 0, y: 0 });
+
+  // Handle Image Upload
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        setImageParams({
+          originalSrc: event.target.result,
+          originalWidth: img.width,
+          originalHeight: img.height,
+        });
+        
+        let newWidth = img.width;
+        let newHeight = img.height;
+        // Default to a sane size if it's massive
+        if (newWidth > 2048) {
+          const ratio = 2048 / newWidth;
+          newWidth = 2048;
+          newHeight = Math.round(newHeight * ratio);
+        }
+
+        setSettings(prev => ({
+          ...prev,
+          targetWidth: newWidth,
+          targetHeight: newHeight,
+        }));
+        
+        // Reset Viewport
+        setViewState({ scale: 1, offsetX: 0, offsetY: 0 });
+      };
+      img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Dimension Handlers
+  const handleWidthChange = (e) => {
+    const val = parseInt(e.target.value) || 0;
+    setSettings(prev => {
+      const next = { ...prev, targetWidth: val };
+      if (prev.aspectRatioLocked && imageParams.originalWidth) {
+        next.targetHeight = Math.round((val / imageParams.originalWidth) * imageParams.originalHeight);
+      }
+      return next;
+    });
+  };
+
+  const handleHeightChange = (e) => {
+    const val = parseInt(e.target.value) || 0;
+    setSettings(prev => {
+      const next = { ...prev, targetHeight: val };
+      if (prev.aspectRatioLocked && imageParams.originalHeight) {
+        next.targetWidth = Math.round((val / imageParams.originalHeight) * imageParams.originalWidth);
+      }
+      return next;
+    });
+  };
+
+  // Viewport Interaction Handlers
+  const handleWheel = (e) => {
+    e.preventDefault();
+    const zoomSensitivity = 0.1;
+    const delta = e.deltaY > 0 ? -zoomSensitivity : zoomSensitivity;
+    setViewState(prev => {
+      let newScale = prev.scale * (1 + delta);
+      newScale = Math.max(0.1, Math.min(newScale, 50)); // Clamp scale between 10% and 5000%
+      return { ...prev, scale: newScale };
+    });
+  };
+
+  const handleMouseDown = (e) => {
+    setIsDragging(true);
+    dragStart.current = { x: e.clientX - viewState.offsetX, y: e.clientY - viewState.offsetY };
+  };
+
+  const handleMouseMove = (e) => {
+    if (!isDragging) return;
+    setViewState(prev => ({
+      ...prev,
+      offsetX: e.clientX - dragStart.current.x,
+      offsetY: e.clientY - dragStart.current.y
+    }));
+  };
+
+  const handleMouseUp = () => setIsDragging(false);
+
+  const centerView = () => setViewState({ scale: 1, offsetX: 0, offsetY: 0 });
+
+  // Viewport Source Helpers
+  const getActiveSrc = (viewMode) => {
+    if (viewMode === 'original') return imageParams.originalSrc;
+    if (viewMode === 'snapshot') return snapshotImage;
+    return processedImage;
+  };
+
+  // Preset helper
+  const applyPreset = (size) => {
+    setSettings(prev => ({
+      ...prev,
+      targetWidth: size,
+      targetHeight: size,
+      aspectRatioLocked: false // Presets usually imply forcing a square
+    }));
+  };
+
+  const applyScale = (divisor) => {
+    if (!imageParams.originalWidth || !imageParams.originalHeight) return;
+    setSettings(prev => ({
+      ...prev,
+      targetWidth: Math.max(1, Math.round(imageParams.originalWidth / divisor)),
+      targetHeight: Math.max(1, Math.round(imageParams.originalHeight / divisor)),
+      // Keep aspect ratio locked state as is, since we are scaling proportionally
+    }));
+  };
+
+  // Core Processing Function
+  const processTexture = useCallback(async () => {
+    if (!imageParams.originalSrc || settings.targetWidth <= 0 || settings.targetHeight <= 0) return;
+    setIsProcessing(true);
+
+    // Yield to the event loop so the "Processing..." UI can render
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    try {
+      const img = new Image();
+      img.src = imageParams.originalSrc;
+      await new Promise((resolve) => { img.onload = resolve; });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = settings.targetWidth;
+      canvas.height = settings.targetHeight;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      // NEW: Anti-Aliasing (Pre-Blur Filter)
+      let sourceImg = img;
+      if (settings.preBlur > 0) {
+        const blurCanvas = document.createElement('canvas');
+        blurCanvas.width = img.width;
+        blurCanvas.height = img.height;
+        const bCtx = blurCanvas.getContext('2d');
+        bCtx.filter = `blur(${settings.preBlur}px)`;
+        bCtx.drawImage(img, 0, 0);
+        sourceImg = blurCanvas;
+      }
+
+      // 1. Setup Scaling Algorithm
+      if (settings.resampleMethod === 'nearest') {
+        ctx.imageSmoothingEnabled = false;
+      } else if (settings.resampleMethod === 'bilinear') {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'low';
+      } else if (settings.resampleMethod === 'bicubic') {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+      } else {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+      }
+
+      // 2. Draw scaled image
+      ctx.drawImage(sourceImg, 0, 0, settings.targetWidth, settings.targetHeight);
+
+      // 3. Bit Depth, Dithering & Channels Processing
+      if (settings.bitDepth < 8 || settings.dithering !== 'none' || !settings.channels.r || !settings.channels.g || !settings.channels.b || !settings.channels.a || settings.gamma !== 1.0) {
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imageData.data;
+        const width = canvas.width;
+        const height = canvas.height;
+
+        const levels = Math.pow(2, settings.bitDepth) - 1;
+        const factor = 255 / levels;
+
+        for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+            const idx = (y * width + x) * 4;
+
+            // Channels
+            const r = settings.channels.r ? data[idx] : 0;
+            const g = settings.channels.g ? data[idx + 1] : 0;
+            const b = settings.channels.b ? data[idx + 2] : 0;
+            const a = settings.channels.a ? data[idx + 3] : 255; // Keep alpha solid if unchecked to prevent invisible textures
+
+            // Gamma
+            let rr = r, gg = g, bb = b;
+            if (settings.gamma !== 1.0) {
+              const invGamma = 1.0 / settings.gamma;
+              rr = 255 * Math.pow(r / 255, invGamma);
+              gg = 255 * Math.pow(g / 255, invGamma);
+              bb = 255 * Math.pow(b / 255, invGamma);
+            }
+
+            // Quantization / Dithering
+            if (settings.bitDepth < 8) {
+              if (settings.dithering === 'ordered') {
+                // Bayer 4x4 matrix
+                const bayer = [
+                  [0, 8, 2, 10],
+                  [12, 4, 14, 6],
+                  [3, 11, 1, 9],
+                  [15, 7, 13, 5]
+                ];
+                const threshold = (bayer[y % 4][x % 4] / 16) - 0.5;
+                
+                data[idx] = Math.max(0, Math.min(255, Math.round((rr / factor) + threshold) * factor));
+                data[idx + 1] = Math.max(0, Math.min(255, Math.round((gg / factor) + threshold) * factor));
+                data[idx + 2] = Math.max(0, Math.min(255, Math.round((bb / factor) + threshold) * factor));
+                data[idx + 3] = a;
+
+              } else if (settings.dithering === 'floyd-steinberg' || settings.dithering === 'atkinson') {
+                const oldR = rr; const oldG = gg; const oldB = bb;
+                const newR = Math.round(oldR / factor) * factor;
+                const newG = Math.round(oldG / factor) * factor;
+                const newB = Math.round(oldB / factor) * factor;
+
+                data[idx] = newR;
+                data[idx + 1] = newG;
+                data[idx + 2] = newB;
+                data[idx + 3] = a;
+
+                const errR = oldR - newR;
+                const errG = oldG - newG;
+                const errB = oldB - newB;
+
+                const distributeError = (xOffset, yOffset, weight) => {
+                  if (x + xOffset >= 0 && x + xOffset < width && y + yOffset >= 0 && y + yOffset < height) {
+                    const nIdx = ((y + yOffset) * width + (x + xOffset)) * 4;
+                    data[nIdx] = Math.max(0, Math.min(255, data[nIdx] + errR * weight));
+                    data[nIdx + 1] = Math.max(0, Math.min(255, data[nIdx + 1] + errG * weight));
+                    data[nIdx + 2] = Math.max(0, Math.min(255, data[nIdx + 2] + errB * weight));
+                  }
+                };
+
+                if (settings.dithering === 'floyd-steinberg') {
+                  distributeError(1, 0, 7 / 16);
+                  distributeError(-1, 1, 3 / 16);
+                  distributeError(0, 1, 5 / 16);
+                  distributeError(1, 1, 1 / 16);
+                } else if (settings.dithering === 'atkinson') {
+                  const w = 1 / 8;
+                  distributeError(1, 0, w);
+                  distributeError(2, 0, w);
+                  distributeError(-1, 1, w);
+                  distributeError(0, 1, w);
+                  distributeError(1, 1, w);
+                  distributeError(0, 2, w);
+                }
+
+              } else {
+                // Direct Quantization
+                data[idx] = Math.round(rr / factor) * factor;
+                data[idx + 1] = Math.round(gg / factor) * factor;
+                data[idx + 2] = Math.round(bb / factor) * factor;
+                data[idx + 3] = Math.round(a / factor) * factor;
+              }
+            } else {
+               // Just apply channels/gamma
+               data[idx] = rr;
+               data[idx+1] = gg;
+               data[idx+2] = bb;
+               data[idx+3] = a;
+            }
+          }
+        }
+
+        // --- NEW: Post-Process Edge AA (FXAA-lite) ---
+        if (settings.postAA > 0) {
+          const tempData = new Uint8ClampedArray(data);
+          const threshold = 20; // Edge luma threshold sensitivity
+          const blend = settings.postAA / 100;
+
+          for (let y = 1; y < height - 1; y++) {
+            for (let x = 1; x < width - 1; x++) {
+              const idx = (y * width + x) * 4;
+              
+              // Calculate perceived brightness (Luma) of current pixel and neighbors
+              const getLuma = (i) => 0.299 * tempData[i] + 0.587 * tempData[i+1] + 0.114 * tempData[i+2];
+              
+              const lC = getLuma(idx);
+              const lU = getLuma(idx - width * 4);
+              const lD = getLuma(idx + width * 4);
+              const lL = getLuma(idx - 4);
+              const lR = getLuma(idx + 4);
+
+              const lMin = Math.min(lC, lU, lD, lL, lR);
+              const lMax = Math.max(lC, lU, lD, lL, lR);
+              
+              // If difference between darkest and brightest neighbor is high, it's an edge
+              if (lMax - lMin > threshold) {
+                // Determine edge direction (horizontal or vertical)
+                const dirX = Math.abs(lL - lR);
+                const dirY = Math.abs(lU - lD);
+                
+                let blurR, blurG, blurB;
+                
+                if (dirX > dirY) {
+                    // Vertical edge, sample horizontally to smooth
+                    blurR = (tempData[idx-4] + tempData[idx] + tempData[idx+4]) / 3;
+                    blurG = (tempData[idx-3] + tempData[idx+1] + tempData[idx+5]) / 3;
+                    blurB = (tempData[idx-2] + tempData[idx+2] + tempData[idx+6]) / 3;
+                } else {
+                    // Horizontal edge, sample vertically to smooth
+                    blurR = (tempData[idx-width*4] + tempData[idx] + tempData[idx+width*4]) / 3;
+                    blurG = (tempData[idx-width*4+1] + tempData[idx+1] + tempData[idx+width*4+1]) / 3;
+                    blurB = (tempData[idx-width*4+2] + tempData[idx+2] + tempData[idx+width*4+2]) / 3;
+                }
+                
+                // Blend original pixel with smoothed pixel based on slider strength
+                data[idx] = tempData[idx] * (1 - blend) + blurR * blend;
+                data[idx+1] = tempData[idx+1] * (1 - blend) + blurG * blend;
+                data[idx+2] = tempData[idx+2] * (1 - blend) + blurB * blend;
+              }
+            }
+          }
+        }
+        // --- END Post-Process AA ---
+
+        ctx.putImageData(imageData, 0, 0);
+      }
+
+      setProcessedImage(canvas.toDataURL('image/png'));
+    } catch (err) {
+      console.error(err);
+      alert("Error processing image. Check console.");
+    } finally {
+      setIsProcessing(false);
+    }
+  }, [imageParams.originalSrc, settings]);
+
+
+  const downloadProcessed = () => {
+    if (!processedImage) return;
+    const a = document.createElement('a');
+    a.href = processedImage;
+    a.download = `texture_${settings.targetWidth}x${settings.targetHeight}_${settings.bitDepth}bpc.png`;
+    a.click();
+  };
+
+  const bgGridStyle = {
+    backgroundImage: `linear-gradient(45deg, #1f2937 25%, transparent 25%, transparent 75%, #1f2937 75%, #1f2937), linear-gradient(45deg, #1f2937 25%, transparent 25%, transparent 75%, #1f2937 75%, #1f2937)`,
+    backgroundSize: `20px 20px`,
+    backgroundPosition: `0 0, 10px 10px`,
+    backgroundColor: `#111827`
+  };
+
+  return (
+    <div className="flex h-screen bg-neutral-900 text-neutral-100 font-sans overflow-hidden">
+      
+      {/* Sidebar Controls */}
+      <div className="w-80 bg-neutral-800 border-r border-neutral-700 flex flex-col z-10 shadow-xl overflow-y-auto">
+        <div className="p-4 border-b border-neutral-700 bg-neutral-900/50">
+          <h1 className="text-xl font-bold flex items-center gap-2 text-blue-400">
+            <Settings2 size={24} />
+            TextureOps Pro
+          </h1>
+          <p className="text-xs text-neutral-400 mt-1">Gamedev Resolution & Bitrate Tool</p>
+        </div>
+
+        <div className="p-4 flex flex-col gap-6">
+          
+          {/* Upload Section */}
+          <div className="flex flex-col gap-2">
+            <label className="text-sm font-semibold text-neutral-300 flex items-center gap-2 uppercase tracking-wider">
+              <Upload size={16} /> Input Texture
+            </label>
+            <label className="cursor-pointer border-2 border-dashed border-neutral-600 hover:border-blue-500 rounded-lg p-4 flex flex-col items-center justify-center transition-colors bg-neutral-900/30">
+              <ImageIcon size={32} className="text-neutral-400 mb-2" />
+              <span className="text-sm text-neutral-300">Click to load image</span>
+              <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
+            </label>
+            {imageParams.originalWidth > 0 && (
+              <div className="text-xs text-neutral-500 text-center">
+                Original Size: {imageParams.originalWidth} x {imageParams.originalHeight}
+              </div>
+            )}
+          </div>
+
+          {/* Resolution Section */}
+          <div className="flex flex-col gap-2">
+            <label className="text-sm font-semibold text-neutral-300 flex items-center justify-between uppercase tracking-wider">
+              <span className="flex items-center gap-2"><Maximize size={16} /> Resolution</span>
+              <button 
+                onClick={() => setSettings(s => ({...s, aspectRatioLocked: !s.aspectRatioLocked}))}
+                className={`p-1 rounded hover:bg-neutral-700 ${settings.aspectRatioLocked ? 'text-blue-400' : 'text-neutral-500'}`}
+                title="Lock Aspect Ratio"
+              >
+                {settings.aspectRatioLocked ? <Lock size={16} /> : <Unlock size={16} />}
+              </button>
+            </label>
+
+            <div className="flex flex-col gap-1">
+              <div className="text-[10px] text-neutral-500 uppercase tracking-wide">Square Presets</div>
+              <div className="flex gap-1">
+                 {[2048, 1024, 512, 256].map(size => (
+                   <button 
+                     key={size} 
+                     onClick={() => applyPreset(size)}
+                     className="flex-1 bg-neutral-700 hover:bg-blue-600 text-neutral-200 text-xs py-1 rounded transition-colors"
+                   >
+                     {size}
+                   </button>
+                 ))}
+              </div>
+              
+              <div className="text-[10px] text-neutral-500 uppercase tracking-wide mt-1">Scale Original</div>
+              <div className="flex gap-1">
+                 {[2, 4, 8].map(divisor => (
+                   <button 
+                     key={`div${divisor}`} 
+                     onClick={() => applyScale(divisor)}
+                     className="flex-1 bg-neutral-700 hover:bg-emerald-600 text-neutral-200 text-xs py-1 rounded transition-colors"
+                     title={`Divide original resolution by ${divisor}`}
+                   >
+                     ÷{divisor}
+                   </button>
+                 ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 mt-1">
+              <div>
+                <label className="text-xs text-neutral-500">Width</label>
+                <input 
+                  type="number" 
+                  value={settings.targetWidth} 
+                  onChange={handleWidthChange}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-neutral-500">Height</label>
+                <input 
+                  type="number" 
+                  value={settings.targetHeight} 
+                  onChange={handleHeightChange}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+                />
+              </div>
+            </div>
+            
+            <label className="text-xs text-neutral-500 mt-2">Resample Method</label>
+            <select 
+              value={settings.resampleMethod}
+              onChange={e => setSettings(s => ({...s, resampleMethod: e.target.value}))}
+              className="w-full bg-neutral-900 border border-neutral-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+            >
+              <option value="nearest">Nearest Neighbor (Point / Pixel Art)</option>
+              <option value="bilinear">Bilinear (Fast / Smooth)</option>
+              <option value="bicubic">Bicubic (Standard)</option>
+              <option value="high">Lanczos (High Quality Downsampling)</option>
+            </select>
+
+            <label className="text-xs text-neutral-500 mt-2 flex justify-between">
+              <span>Pre-filter AA (Blur)</span>
+              <span>{settings.preBlur}px</span>
+            </label>
+            <input 
+              type="range" 
+              min="0" max="10" step="0.5"
+              value={settings.preBlur} 
+              onChange={e => setSettings(s => ({...s, preBlur: parseFloat(e.target.value)}))}
+              className="w-full accent-blue-500"
+            />
+            <p className="text-[10px] text-neutral-500 leading-tight">Reduces high-frequency aliasing/moiré before downscaling.</p>
+            
+            {/* NEW: Post AA Control */}
+            <label className="text-xs text-neutral-500 mt-3 flex justify-between">
+              <span className="text-blue-300 font-medium">Post-Process AA (FXAA-lite)</span>
+              <span>{settings.postAA}%</span>
+            </label>
+            <input 
+              type="range" 
+              min="0" max="100" step="5"
+              value={settings.postAA} 
+              onChange={e => setSettings(s => ({...s, postAA: parseInt(e.target.value)}))}
+              className="w-full accent-blue-500"
+            />
+            <p className="text-[10px] text-blue-400/70 leading-tight">Smooths jagged edges after all processing. Note: Introduces intermediate colors, breaking strict bit-depth limits.</p>
+          </div>
+
+          {/* Color & Bitrate Section */}
+          <div className="flex flex-col gap-2 border-t border-neutral-700 pt-4">
+            <label className="text-sm font-semibold text-neutral-300 flex items-center gap-2 uppercase tracking-wider">
+              <SlidersHorizontal size={16} /> Precision & Color
+            </label>
+            
+            <label className="text-xs text-neutral-500">Bit Depth (Per Channel)</label>
+            <select 
+              value={settings.bitDepth}
+              onChange={e => setSettings(s => ({...s, bitDepth: parseInt(e.target.value)}))}
+              className="w-full bg-neutral-900 border border-neutral-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+            >
+              <option value="8">8-bit / 256 levels (Standard)</option>
+              <option value="6">6-bit / 64 levels</option>
+              <option value="4">4-bit / 16 levels</option>
+              <option value="2">2-bit / 4 levels</option>
+              <option value="1">1-bit / 2 levels (Monochrome)</option>
+            </select>
+
+            {settings.bitDepth < 8 && (
+              <>
+                <label className="text-xs text-neutral-500 mt-2">Dithering Method</label>
+                <select 
+                  value={settings.dithering}
+                  onChange={e => setSettings(s => ({...s, dithering: e.target.value}))}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded p-2 text-sm focus:border-blue-500 outline-none"
+                >
+                  <option value="none">None (Direct Quantization / Banding)</option>
+                  <option value="ordered">Ordered (Bayer 4x4 / Retro PS1)</option>
+                  <option value="floyd-steinberg">Floyd-Steinberg (Error Diffusion / Smooth)</option>
+                  <option value="atkinson">Atkinson (High Contrast / Mac Style)</option>
+                </select>
+              </>
+            )}
+
+            <label className="text-xs text-neutral-500 mt-2">Gamma Override</label>
+             <input 
+                  type="range" 
+                  min="0.1" max="3.0" step="0.1"
+                  value={settings.gamma} 
+                  onChange={e => setSettings(s => ({...s, gamma: parseFloat(e.target.value)}))}
+                  className="w-full accent-blue-500"
+              />
+              <div className="text-right text-xs text-neutral-400">{settings.gamma.toFixed(1)}</div>
+
+            <label className="text-xs text-neutral-500 mt-2">Channel Mask</label>
+            <div className="flex gap-2 justify-between">
+              {['r', 'g', 'b', 'a'].map(ch => (
+                <button
+                  key={ch}
+                  onClick={() => setSettings(s => ({...s, channels: {...s.channels, [ch]: !s.channels[ch]}}))}
+                  className={`flex-1 py-1 rounded text-sm font-bold flex items-center justify-center gap-1 ${
+                    settings.channels[ch] 
+                      ? (ch === 'r' ? 'bg-red-900/50 text-red-400 border border-red-700' : 
+                         ch === 'g' ? 'bg-green-900/50 text-green-400 border border-green-700' : 
+                         ch === 'b' ? 'bg-blue-900/50 text-blue-400 border border-blue-700' : 
+                         'bg-neutral-700 text-white border border-neutral-500')
+                      : 'bg-neutral-900 text-neutral-600 border border-neutral-800'
+                  }`}
+                >
+                  {settings.channels[ch] ? <CheckSquare size={14}/> : <Square size={14}/>}
+                  {ch.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Action Buttons */}
+          <div className="mt-4 flex flex-col gap-3">
+            <button 
+              onClick={processTexture}
+              disabled={!imageParams.originalSrc || isProcessing}
+              className={`w-full py-3 rounded font-bold shadow-lg transition-all ${!imageParams.originalSrc ? 'bg-neutral-700 text-neutral-500 cursor-not-allowed' : isProcessing ? 'bg-blue-600 animate-pulse text-white' : 'bg-blue-500 hover:bg-blue-400 text-white'}`}
+            >
+              {isProcessing ? 'Processing Texture...' : 'Apply Processing'}
+            </button>
+            
+            <div className="flex gap-2">
+              <button 
+                onClick={() => setSnapshotImage(processedImage)}
+                disabled={!processedImage}
+                className={`flex-1 py-2 rounded font-bold flex items-center justify-center gap-2 border transition-colors ${!processedImage ? 'border-neutral-700 text-neutral-600 cursor-not-allowed' : 'border-emerald-600 text-emerald-100 bg-emerald-900/30 hover:bg-emerald-800/50'}`}
+                title="Save current result to Snapshot for A/B comparison"
+              >
+                <Camera size={16} /> Snapshot
+              </button>
+              <button 
+                onClick={downloadProcessed}
+                disabled={!processedImage}
+                className={`flex-1 py-2 rounded font-bold flex items-center justify-center gap-2 border transition-colors ${!processedImage ? 'border-neutral-700 text-neutral-600 cursor-not-allowed' : 'border-neutral-500 text-neutral-200 hover:bg-neutral-800'}`}
+              >
+                <Download size={16} /> Export
+              </button>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      {/* Main Workspace - Dual Viewport */}
+      <div className="flex-1 relative bg-neutral-950 flex flex-col">
+        
+        {/* Workspace Toolbar */}
+        <div className="h-12 border-b border-neutral-800 flex items-center justify-between px-4 bg-neutral-900">
+           <div className="text-sm text-neutral-400 flex gap-4">
+             <span>Use Mouse Wheel to Zoom, Click & Drag to Pan. Views are synced.</span>
+           </div>
+           <div className="flex items-center gap-2">
+             <button onClick={() => setViewState(s => ({...s, scale: s.scale * 1.2}))} className="p-2 hover:bg-neutral-800 rounded text-neutral-400 hover:text-white"><ZoomIn size={18}/></button>
+             <button onClick={() => setViewState(s => ({...s, scale: s.scale / 1.2}))} className="p-2 hover:bg-neutral-800 rounded text-neutral-400 hover:text-white"><ZoomOut size={18}/></button>
+             <button onClick={centerView} className="px-3 py-1 text-sm border border-neutral-700 hover:bg-neutral-800 rounded text-neutral-300 ml-2">Reset View</button>
+           </div>
+        </div>
+
+        {/* Viewports Container */}
+        <div 
+          className="flex-1 flex overflow-hidden cursor-move"
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+        >
+          {/* Viewport 1: Left */}
+          <div className="flex-1 border-r border-neutral-800 relative overflow-hidden" style={bgGridStyle}>
+             <div className="absolute top-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded backdrop-blur z-10 border border-neutral-700 flex items-center gap-2">
+               <select 
+                  value={leftView} 
+                  onChange={(e) => setLeftView(e.target.value)}
+                  className="bg-transparent border-none outline-none font-bold text-blue-300 cursor-pointer"
+               >
+                 <option value="original" className="bg-neutral-900 text-white">Original View</option>
+                 <option value="processed" className="bg-neutral-900 text-white" disabled={!processedImage}>Current Processed</option>
+                 <option value="snapshot" className="bg-neutral-900 text-emerald-400" disabled={!snapshotImage}>Snapshot A</option>
+               </select>
+               {getActiveSrc(leftView) && leftView !== 'original' && `(${settings.targetWidth}x${settings.targetHeight})`}
+               {getActiveSrc(leftView) && leftView === 'original' && `(${imageParams.originalWidth}x${imageParams.originalHeight})`}
+             </div>
+             
+             {getActiveSrc(leftView) ? (
+               <div 
+                  className="absolute origin-center transition-transform duration-75"
+                  style={{
+                    top: '50%', left: '50%',
+                    transform: `translate(calc(-50% + ${viewState.offsetX}px), calc(-50% + ${viewState.offsetY}px)) scale(${viewState.scale})`,
+                    imageRendering: 'pixelated'
+                  }}
+               >
+                 <img 
+                   src={getActiveSrc(leftView)} 
+                   alt="Left View" 
+                   className={`max-w-none shadow-[0_0_0_1px_rgba(255,255,255,0.2)] ${leftView === 'processed' && isProcessing ? 'opacity-50' : ''}`}
+                   style={leftView !== 'original' ? { width: `${imageParams.originalWidth}px`, height: `${imageParams.originalHeight}px` } : {}}
+                 />
+               </div>
+             ) : (
+               <div className="w-full h-full flex items-center justify-center text-neutral-600">Select a source</div>
+             )}
+          </div>
+
+          {/* Viewport 2: Right */}
+          <div className="flex-1 relative overflow-hidden" style={bgGridStyle}>
+             <div className="absolute top-2 left-2 bg-black/70 text-blue-300 text-xs px-2 py-1 rounded backdrop-blur z-10 border border-blue-900/50 flex items-center gap-2">
+               <select 
+                  value={rightView} 
+                  onChange={(e) => setRightView(e.target.value)}
+                  className="bg-transparent border-none outline-none font-bold cursor-pointer"
+               >
+                 <option value="original" className="bg-neutral-900 text-white">Original View</option>
+                 <option value="processed" className="bg-neutral-900 text-white" disabled={!processedImage}>Current Processed</option>
+                 <option value="snapshot" className="bg-neutral-900 text-emerald-400" disabled={!snapshotImage}>Snapshot A</option>
+               </select>
+               {getActiveSrc(rightView) && rightView !== 'original' && `(${settings.targetWidth}x${settings.targetHeight})`}
+               {getActiveSrc(rightView) && rightView === 'original' && `(${imageParams.originalWidth}x${imageParams.originalHeight})`}
+             </div>
+             
+             {rightView === 'processed' && isProcessing && (
+                <div className="absolute inset-0 bg-black/50 backdrop-blur-sm z-20 flex items-center justify-center">
+                  <div className="bg-neutral-900 p-4 rounded-lg shadow-xl flex items-center gap-3 border border-neutral-700 text-white">
+                    <div className="w-5 h-5 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                    Crunching Pixels...
+                  </div>
+                </div>
+             )}
+
+             {getActiveSrc(rightView) ? (
+               <div 
+                  className="absolute origin-center transition-transform duration-75"
+                  style={{
+                    top: '50%', left: '50%',
+                    transform: `translate(calc(-50% + ${viewState.offsetX}px), calc(-50% + ${viewState.offsetY}px)) scale(${viewState.scale})`,
+                    imageRendering: 'pixelated'
+                  }}
+               >
+                 <img 
+                   src={getActiveSrc(rightView)} 
+                   alt="Right View" 
+                   className="max-w-none shadow-[0_0_0_1px_rgba(59,130,246,0.5)]"
+                   style={rightView !== 'original' ? { width: `${imageParams.originalWidth}px`, height: `${imageParams.originalHeight}px` } : {}}
+                 />
+               </div>
+             ) : (
+               <div className="w-full h-full flex items-center justify-center text-neutral-600">Apply processing to view result</div>
+             )}
+          </div>
+        </div>
+      </div>
+
+    </div>
+  );
+}\n      const root = ReactDOM.createRoot(document.getElementById('root'));\n      root.render(<App />);\n    </script>\n</body>\n</html>

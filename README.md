@@ -1,0 +1,1 @@
+# Texture Optimizer Pro\n\nA Progressive Web App (PWA) to resize and optimize textures.\n\n## Features\n- Fully responsive web-based UI\n- Export capabilities\n- Installable via Chrome (PWA)\n- Works seamlessly on GitHub Pages\n\n## Installation\nNo installation required! Just visit the GitHub Pages link and click the 'Install' icon in your browser's address bar.\n
